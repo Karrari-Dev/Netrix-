@@ -14,7 +14,7 @@ except ImportError:
     sys.exit(1)
 
 # ========== Version ==========
-VERSION = "4.0.0"
+VERSION = "5.0.0"
 
 ROOT_DIR = Path("/root")
 NETRIX_CONFIG_DIR = ROOT_DIR / "netrix"
@@ -67,6 +67,7 @@ KCP_PROFILES = {
     "cpu-efficient": {"nodelay": 0, "interval": 50, "resend": 3, "nc": 0, "sndwnd": 128,  "rcvwnd": 128,  "mtu": 1400, "data_shard": 10, "parity_shard": 2},
 }
 
+# Defaults aligned with netrix.go: defaultRawSocket* (rawSocketOptsFromYAML)
 RAWSOCKET_MTU = 1450
 RAWSOCKET_SND_WND = 1024
 RAWSOCKET_RCV_WND = 1024
@@ -75,6 +76,7 @@ RAWSOCKET_PARITY_SHARD = 1
 RAWSOCKET_SOCK_BUF = 2 * 1024 * 1024
 RAWSOCKET_PROFILES = {
     "balanced": {},
+    # Higher windows/buffers for throughput (still explicit in YAML)
     "aggressive": {"snd_wnd": 8192, "rcv_wnd": 8192, "sock_buf": 8 * 1024 * 1024},
     "latency": {"mtu": 1200, "snd_wnd": 2048, "rcv_wnd": 2048, "sock_buf": 4 * 1024 * 1024},
     "cpu-efficient": {"mtu": 1280, "snd_wnd": 1024, "rcv_wnd": 1024, "sock_buf": 2 * 1024 * 1024},
@@ -662,6 +664,292 @@ def is_rawsocket_transport(transport: str) -> bool:
     t = (transport or "").strip().lower()
     return t in ("rawsocket", "rawmux")
 
+
+def is_veil_transport(transport: str) -> bool:
+    t = (transport or "").strip().lower()
+    return t in ("veil", "veilmux")
+
+VEIL_DEFAULT_PROFILE_KEY_ID = "netrix-veil"
+VEIL_MIN_PSK = 16
+VEIL_MIN_PQ_MTU = 1320
+
+def get_default_veil_config(profile: str = "balanced") -> dict:
+    """Defaults matching veil_config.go resolveVeilSettings (Enter in the wizard = these)."""
+    return {
+        "mode": "mimic",
+        "cover": "quic",
+        "sni": "www.google.com",
+        "cipher": "chacha20",
+        "hop_ports": [],
+        "hop_interval_sec": 90,
+        "profile_key_id": VEIL_DEFAULT_PROFILE_KEY_ID,
+        "psk": "",
+        "pq": True,
+        "lanes": 4,
+        "lane_ttl_sec": 300,
+        "pad_min": 0,
+        "pad_max": 128,
+        "jitter_ms": "",
+        "fec": "10/3",
+        "mtu": 1350,
+        "rekey_sec": 600,
+    }
+
+def _veil_id_ok(v: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9._-]{1,64}", v or ""))
+
+def _veil_valid_hostname(h: str) -> bool:
+    if not h or len(h) > 253:
+        return False
+    if re.fullmatch(r"[0-9.]+", h) or ":" in h:
+        return False  # IP literals are not a cover SNI
+    for label in h.split("."):
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,63}", label) or label[0] == "-" or label[-1] == "-":
+            return False
+    return True
+
+def _veil_parse_fec(s) -> tuple:
+    s = str(s if s is not None else "").strip()
+    if s == "":
+        return 10, 3
+    parts = s.split("/")
+    if len(parts) != 2:
+        raise ValueError('veil.fec: expected "data/parity" (e.g. 10/3) or "0/0" to disable')
+    try:
+        ds, ps = int(parts[0].strip()), int(parts[1].strip())
+    except ValueError:
+        raise ValueError('veil.fec: expected "data/parity" (e.g. 10/3) or "0/0" to disable')
+    if ds < 0 or ps < 0 or ds > 255 or ps > 255 or ds + ps > 256 or (ds == 0) != (ps == 0):
+        raise ValueError('veil.fec: two positive counts totaling at most 256, or "0/0"')
+    return ds, ps
+
+def _veil_parse_jitter(s) -> tuple:
+    s = str(s if s is not None else "").strip()
+    if s == "":
+        return 0, 0
+    try:
+        if "-" in s:
+            lo, hi = (int(x.strip()) for x in s.split("-", 1))
+        else:
+            lo, hi = 0, int(s)
+    except ValueError:
+        raise ValueError('veil.jitter_ms: expected "min-max" milliseconds, e.g. 0-8')
+    if lo < 0 or hi < lo or hi > 500:
+        raise ValueError("veil.jitter_ms: need 0 <= min <= max <= 500")
+    return lo, hi
+
+def _veil_parse_ports(raw) -> list:
+    if raw in (None, "", []):
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else str(raw).replace(" ", "").split(",")
+    out = []
+    for it in items:
+        if str(it).strip() == "":
+            continue
+        try:
+            p = int(str(it).strip())
+        except ValueError:
+            raise ValueError(f"veil.hop_ports: '{it}' is not a port number")
+        if not 1 <= p <= 65535:
+            raise ValueError(f"veil.hop_ports: {p} is outside 1..65535")
+        if p in out:
+            raise ValueError(f"veil.hop_ports: duplicate port {p}")
+        out.append(p)
+    if len(out) > 32:
+        raise ValueError("veil.hop_ports: maximum 32 ports")
+    return out
+
+def normalize_veil_block(src: dict | None, fallback_psk: str = "", profile: str = "balanced") -> dict:
+    """Defaults + the same validation as veil_config.go, so a bad value is reported by the
+    script (with the field name) instead of surfacing later as a CONFIG ERROR in the live log."""
+    block = get_default_veil_config(profile)
+    for k, v in dict(src or {}).items():
+        if v is not None:
+            block[k] = v
+    mode = str(block.get("mode") or "mimic").strip().lower()
+    if mode not in ("mimic", "random"):
+        raise ValueError("veil.mode: expected mimic or random")
+    block["mode"] = mode
+    cover = str(block.get("cover") or "quic").strip().lower()
+    if cover == "tls":
+        raise ValueError("veil.cover: tls is reserved for a future release; use quic")
+    if cover != "quic":
+        raise ValueError("veil.cover: expected quic")
+    block["cover"] = cover
+    sni = str(block.get("sni") or "www.google.com").strip().lower()
+    if not _veil_valid_hostname(sni):
+        raise ValueError(f"veil.sni: '{sni}' is not a DNS hostname")
+    block["sni"] = sni
+    cipher = str(block.get("cipher") or "chacha20").strip().lower()
+    if cipher not in ("chacha20", "chacha20-poly1305", "xchacha20-poly1305", "aes-gcm", "aes-256-gcm", "aesgcm"):
+        raise ValueError("veil.cipher: expected chacha20 or aes-gcm")
+    block["cipher"] = cipher
+    pkid = str(block.get("profile_key_id") or "").strip()
+    if not _veil_id_ok(pkid):
+        raise ValueError("veil.profile_key_id: required, 1..64 chars of A-Z a-z 0-9 - _ .")
+    block["profile_key_id"] = pkid
+    psk = str(block.get("psk") or "")
+    eff = psk or str(fallback_psk or "")
+    if len(eff) < VEIL_MIN_PSK:
+        where = "veil.psk" if psk else "psk (top-level, used because veil.psk is empty)"
+        raise ValueError(f"{where}: veil needs at least {VEIL_MIN_PSK} characters")
+    if any(c in eff for c in " \t\r\n\x00"):
+        raise ValueError("veil psk must not contain whitespace")
+    block["pq"] = bool(block.get("pq", True)) if not isinstance(block.get("pq"), str) else block["pq"].strip().lower() in ("1", "true", "yes", "y", "on")
+    def _int(k, lo, hi, allow_zero=False):
+        try:
+            v = int(block.get(k))
+        except (TypeError, ValueError):
+            raise ValueError(f"veil.{k}: expected an integer")
+        if not (lo <= v <= hi or (allow_zero and v == 0)):
+            raise ValueError(f"veil.{k}: must be {'0 or ' if allow_zero else ''}{lo}..{hi}")
+        block[k] = v
+        return v
+    _int("lanes", 1, 16)
+    _int("lane_ttl_sec", 30, 86400, allow_zero=True)
+    pmin = _int("pad_min", 0, 1024)
+    pmax = _int("pad_max", 0, 1024)
+    if pmin > pmax:
+        raise ValueError("veil.pad_min must not exceed pad_max")
+    mtu = _int("mtu", 576, 1500)
+    if block["pq"] and mtu < VEIL_MIN_PQ_MTU:
+        raise ValueError(f"veil.mtu: the post-quantum handshake needs mtu >= {VEIL_MIN_PQ_MTU} (or pq: false)")
+    if mtu - 60 - pmin < 256:
+        raise ValueError("veil.pad_min: mtu minus framing and pad_min leaves too little room for data")
+    _int("rekey_sec", 30, 86400, allow_zero=True)
+    _veil_parse_fec(block.get("fec"))
+    block["fec"] = str(block.get("fec") or "10/3").strip()
+    _veil_parse_jitter(block.get("jitter_ms"))
+    block["hop_ports"] = _veil_parse_ports(block.get("hop_ports"))
+    eps = block.get("endpoints") or []
+    if isinstance(eps, str):
+        eps = [e.strip() for e in eps.split(",") if e.strip()]
+    if len(eps) > 16:
+        raise ValueError("veil.endpoints: maximum 16 entries")
+    for ep in eps:
+        host, _, port = str(ep).rpartition(":")
+        if not host or not port.isdigit() or not 1 <= int(port) <= 65535:
+            raise ValueError(f"veil.endpoints: '{ep}' is not host:port")
+    block["endpoints"] = list(eps)
+    if block["hop_ports"]:
+        _int("hop_interval_sec", 10, 3600, allow_zero=True)
+    # drop empty / irrelevant keys so the YAML stays minimal and exact
+    for k in ("psk", "jitter_ms", "hop_ports", "endpoints"):
+        if not block.get(k):
+            block.pop(k, None)
+    if not block.get("hop_ports"):
+        block.pop("hop_interval_sec", None)
+    return block
+
+def merge_veil_yaml(yaml_data: dict, cfg: dict, *, paths: list | None = None, direct_mode: bool = False) -> bool:
+    """Write the veil: block (YAMLVeilConfig in veil_config.go) and normalise per-path blocks."""
+    try:
+        profile = cfg.get("profile", "balanced")
+        fallback_psk = str(yaml_data.get("psk") or cfg.get("psk") or "")
+        src = dict(cfg.get("veil") or {})
+        if not src and paths:
+            # only a backup path uses veil: its block becomes the global default too
+            for p in paths:
+                if is_veil_transport(p.get("transport", "")) and p.get("veil"):
+                    src = dict(p["veil"])
+                    break
+        for src_k, dst_k in (
+            ("veil_mode", "mode"), ("veil_cover", "cover"), ("veil_sni", "sni"),
+            ("veil_cipher", "cipher"), ("veil_profile_key_id", "profile_key_id"),
+            ("veil_psk", "psk"), ("veil_fec", "fec"), ("veil_jitter_ms", "jitter_ms"),
+            ("veil_lanes", "lanes"), ("veil_lane_ttl_sec", "lane_ttl_sec"),
+            ("veil_pad_min", "pad_min"), ("veil_pad_max", "pad_max"), ("veil_mtu", "mtu"),
+            ("veil_rekey_sec", "rekey_sec"), ("veil_hop_interval_sec", "hop_interval_sec"),
+            ("veil_hop_ports", "hop_ports"), ("veil_endpoints", "endpoints"), ("veil_pq", "pq"),
+        ):
+            if cfg.get(src_k) not in (None, "", []):
+                src[dst_k] = cfg[src_k]
+        yaml_data["veil"] = normalize_veil_block(src, fallback_psk, profile)
+        for i, p in enumerate(yaml_data.get("paths") or []):
+            if p.get("veil") is not None:
+                try:
+                    p["veil"] = normalize_veil_block(p["veil"], fallback_psk, profile)
+                except ValueError as e:
+                    raise ValueError(f"paths[{i}].{e}")
+        return True
+    except Exception as e:
+        print(f"  {FG_RED}veil YAML error: {e}{RESET}")
+        return False
+
+def _ask_veil_value(prompt: str, default: str, check) -> str:
+    """Prompt until check(value) passes; Enter keeps the default."""
+    while True:
+        try:
+            raw = input(_input_prompt(f"{prompt} [{default}]" if default != "" else prompt)).strip()
+        except KeyboardInterrupt:
+            exit_script()
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            print(f"  {FG_RED}⚠️  Please use English/ASCII characters.{RESET}")
+            continue
+        val = raw if raw else default
+        try:
+            check(val)
+            return val
+        except ValueError as e:
+            print(f"  {FG_RED}⚠️  {e}{RESET}")
+
+def _veil_check_sni(v: str) -> None:
+    if not _veil_valid_hostname(v.lower()):
+        raise ValueError("expected a DNS hostname, e.g. www.google.com")
+
+def _veil_check_id(v: str) -> None:
+    if not _veil_id_ok(v):
+        raise ValueError("1..64 chars of A-Z a-z 0-9 - _ .")
+
+def ask_veil_settings() -> dict:
+    """Interactive VEIL settings. Every Enter stores the documented default; both peers must match."""
+    d = get_default_veil_config()
+    _section("VEIL TRANSPORT")
+    print(f"  {FG_CYAN}Anti-DPI UDP transport: port-hopping, anti-probe, PQ handshake, KCP+FEC{RESET}")
+    print(f"  {FG_YELLOW}Use the SAME answers on both servers (Enter = default on both).{RESET}")
+    print(f"  {FG_CYAN}1){RESET} {FG_WHITE}mimic{RESET}  (looks like QUIC/HTTP3 — default)")
+    print(f"  {FG_CYAN}2){RESET} {FG_WHITE}random{RESET} (full-entropy packets — try this if QUIC is filtered)")
+    mode = "mimic" if ask_int(f"  {BOLD}Mode{RESET}", min_=1, max_=2, default=1) == 1 else "random"
+    sni = d["sni"]
+    if mode == "mimic":
+        sni = _ask_veil_value("Cover SNI hostname", d["sni"], _veil_check_sni).lower()
+    profile_key_id = _ask_veil_value("Profile key ID (shared label)", d["profile_key_id"], _veil_check_id)
+    def _chk_psk(v):
+        if v == "":
+            return
+        if len(v) < VEIL_MIN_PSK:
+            raise ValueError(f"veil PSK needs at least {VEIL_MIN_PSK} characters (or Enter = use the top-level PSK)")
+        if any(c in v for c in " \t"):
+            raise ValueError("no spaces allowed")
+    raw_psk = _ask_veil_value("Veil PSK [Enter = use the top-level PSK]", "", _chk_psk)
+    pq = ask_yesno(f"  {BOLD}Post-quantum handshake (X25519+ML-KEM-768)?{RESET}", default=True)
+    lanes = ask_int(f"  {BOLD}Parallel lanes{RESET}", min_=1, max_=16, default=d["lanes"])
+    hop_raw = _ask_veil_value("Extra hop ports, comma-separated (open them in the server firewall) [Enter = none]", "",
+                              _veil_parse_ports)
+    hop_ports = _veil_parse_ports(hop_raw)
+    pad_max = ask_int(f"  {BOLD}Max padding bytes{RESET}", min_=0, max_=1024, default=d["pad_max"])
+    fec = _ask_veil_value("FEC data/parity", d["fec"], _veil_parse_fec)
+    mtu_min = VEIL_MIN_PQ_MTU if pq else 576
+    mtu = ask_int(f"  {BOLD}MTU{RESET}", min_=mtu_min, max_=1500, default=d["mtu"])
+    out = {
+        "mode": mode,
+        "cover": "quic",
+        "sni": sni,
+        "profile_key_id": profile_key_id,
+        "pq": pq,
+        "lanes": lanes,
+        "pad_max": pad_max,
+        "fec": fec,
+        "mtu": mtu,
+    }
+    if raw_psk:
+        out["psk"] = raw_psk
+    if hop_ports:
+        out["hop_ports"] = hop_ports
+        out["hop_interval_sec"] = ask_int(f"  {BOLD}Hop interval (sec){RESET}", min_=10, max_=3600, default=d["hop_interval_sec"])
+    return out
+
+
 def apply_rawsocket_detected_to_cfg(cfg: dict, transport: str) -> None:
     """Auto-detect pcap fields and store in cfg (only non-empty values). Never raises."""
     if not is_rawsocket_transport(transport):
@@ -834,15 +1122,18 @@ def ask_transport(include_l3: bool = True, title: str = "TRANSPORT") -> str:
         (5, "wsmux", ""),
         (6, "wssmux", ""),
         (7, "rawsocket", ""),
+        (8, "veil", "VEIL — anti-DPI UDP (PQ + port-hop)"),
     ]
     if include_l3:
-        options.append((8, "l3", ""))
+        options.append((9, "l3", ""))
     transports = {}
     for idx, key, desc in options:
         if key == "l3":
             accent = FG_MAGENTA
         elif key == "rawsocket":
             accent = FG_YELLOW
+        elif key == "veil":
+            accent = FG_GREEN
         else:
             accent = FG_CYAN
         _menu_line(str(idx), key, desc, accent=accent)
@@ -1584,7 +1875,7 @@ def get_default_advanced_config(transport: str) -> dict:
     }
     
 
-    if transport in ("kcpmux", "kcp", "rawsocket", "rawmux"):
+    if transport in ("kcpmux", "kcp", "rawsocket", "rawmux", "veil", "veilmux"):
         base_config.update({
             "udp_read_buffer": 4194304,  
             "udp_write_buffer": 4194304  
@@ -1850,6 +2141,10 @@ def create_server_config_file(tport: int, cfg: dict) -> Path:
         if not merge_rawsocket_yaml(yaml_data, cfg, profile, direct_mode=direct_mode):
             raise ValueError("rawsocket YAML block could not be built")
         print(f"  {FG_GREEN}✅ rawsocket config will be written to YAML (KCP+FEC){RESET}")
+    if is_veil_transport(transport):
+        if not merge_veil_yaml(yaml_data, cfg, direct_mode=direct_mode):
+            raise ValueError("veil YAML block could not be built")
+        print(f"  {FG_GREEN}✅ veil config will be written to YAML (anti-DPI UDP){RESET}")
     
     advanced_default = get_default_advanced_config(transport)
     advanced_default.pop("stream_queue_size", None)
@@ -2058,9 +2353,32 @@ def create_server_config_file(tport: int, cfg: dict) -> Path:
             "rawsocket.parity_shard": f"FEC parity shards (default: {rs_default['parity_shard']})",
             "rawsocket.sock_buf": f"pcap capture buffer in bytes (default: {rs_default.get('sock_buf', RAWSOCKET_SOCK_BUF)})",
         })
+    if is_veil_transport(transport):
+        vd = get_default_veil_config(profile)
+        comments.update({
+            "veil.mode": "Wire shape: mimic (QUIC-like) or random (full entropy)",
+            "veil.cover": "Cover protocol when mode=mimic (quic)",
+            "veil.sni": "Hostname stamped into mimic handshakes",
+            "veil.profile_key_id": "Shared profile label mixed into every key (required, both peers)",
+            "veil.psk": "Optional veil-specific PSK (empty = top-level psk; min 16 chars)",
+            "veil.pq": "Hybrid X25519 + ML-KEM-768 handshake (default true)",
+            "veil.lanes": f"Parallel UDP lanes (default {vd['lanes']})",
+            "veil.lane_ttl_sec": f"Lane socket lifetime before rotation (default {vd['lane_ttl_sec']})",
+            "veil.hop_ports": "Extra UDP ports for port-hopping (listener binds all)",
+            "veil.hop_interval_sec": f"Dialer port-hop period in seconds (default {vd['hop_interval_sec']})",
+            "veil.pad_min": "Min random padding bytes per packet",
+            "veil.pad_max": f"Max random padding bytes per packet (default {vd['pad_max']})",
+            "veil.jitter_ms": 'Send pacing jitter as "min-max" milliseconds',
+            "veil.fec": f'Reed-Solomon "data/parity" (default {vd["fec"]})',
+            "veil.mtu": f"Outer UDP payload budget (default {vd['mtu']})",
+            "veil.rekey_sec": f"Traffic-key ratchet period (default {vd['rekey_sec']})",
+            "veil.cipher": "AEAD suite: chacha20 (default) or aes-gcm",
+        })
     
     if cfg.get("reality") is not None:
         yaml_data["reality"] = dict(cfg["reality"])
+    if cfg.get("veil") is not None and "veil" not in yaml_data:
+        yaml_data["veil"] = dict(cfg["veil"])
     write_yaml_with_comments(config_path, yaml_data, comments)
     
     try:
@@ -2141,6 +2459,8 @@ def create_client_config_file(cfg: dict) -> Path:
                 path_data["aggressive_pool"] = path['aggressive_pool']
             if path.get("reality") is not None:
                 path_data["reality"] = dict(path["reality"])
+            if path.get("veil") is not None:
+                path_data["veil"] = dict(path["veil"])
             yaml_data["paths"].append(path_data)
         
         main_transport = paths[0].get('transport', 'tcpmux')
@@ -2181,6 +2501,12 @@ def create_client_config_file(cfg: dict) -> Path:
     if needs_rawsocket:
         if not merge_rawsocket_yaml(yaml_data, cfg, profile, paths=paths, direct_mode=direct_mode):
             raise ValueError("rawsocket YAML block could not be built")
+    needs_veil = any(is_veil_transport(p.get("transport", "")) for p in paths) or (
+        direct_mode and is_veil_transport(main_transport)
+    )
+    if needs_veil:
+        if not merge_veil_yaml(yaml_data, cfg, paths=paths, direct_mode=direct_mode):
+            raise ValueError("veil YAML block could not be built")
 
     advanced_default = get_default_advanced_config(main_transport)
     advanced_default.pop("stream_queue_size", None)
@@ -2333,6 +2659,8 @@ def create_client_config_file(cfg: dict) -> Path:
     
     if cfg.get("reality") is not None:
         yaml_data["reality"] = dict(cfg["reality"])
+    if cfg.get("veil") is not None and "veil" not in yaml_data:
+        yaml_data["veil"] = dict(cfg["veil"])
     write_yaml_with_comments(config_path, yaml_data, comments)
     
     try:
@@ -2776,13 +3104,14 @@ def create_systemd_service_for_tunnel(config_path: Path) -> bool:
     
     service_content = f"""[Unit]
 Description=Netrix Tunnel - {config_path.name}
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
 ExecCondition={netrix_bin} -check-config {config_path}
 {exec_start_pre}{exec_stop_post}ExecStart={netrix_bin} -config {config_path}
-Restart=on-failure
+Restart=always
 RestartPreventExitStatus=78
 RestartSec=5
 TimeoutStartSec=120
@@ -3104,6 +3433,7 @@ def create_server_tunnel():
             return
         direct_mode = ask_connection_mode_for_transport(transport, server_side=True)
         reality_settings = ask_reality_settings(not direct_mode) if transport == "realitymux" else None
+        veil_settings = ask_veil_settings() if is_veil_transport(transport) else None
         
         
         print(f"\n  {BOLD}{FG_CYAN}Server Configuration:{RESET}")
@@ -3150,6 +3480,9 @@ def create_server_tunnel():
         print(f"\n  {BOLD}{FG_CYAN}Security Settings:{RESET}")
         print("  Enter uses the same default on both servers. Custom keys must match.")
         psk = ask_nonempty(f"  {BOLD}Pre-shared Key (PSK):{RESET}", default=DEFAULT_PSK)
+        while veil_settings is not None and not veil_settings.get("psk") and len(psk) < VEIL_MIN_PSK:
+            print(f"  {FG_RED}⚠️  veil uses this PSK (no veil PSK was set): it needs at least {VEIL_MIN_PSK} characters.{RESET}")
+            psk = ask_nonempty(f"  {BOLD}Pre-shared Key (PSK):{RESET}", default=DEFAULT_PSK)
         
         encryption_config = configure_encryption()
         encryption_enabled = encryption_config["enabled"]
@@ -3508,6 +3841,8 @@ def create_server_tunnel():
         
         if reality_settings is not None:
             cfg["reality"] = reality_settings
+        if veil_settings is not None:
+            cfg["veil"] = veil_settings
         config_path = create_server_config_file(tport, cfg)
         
         print()
@@ -3561,6 +3896,7 @@ def create_client_tunnel():
             return
         direct_mode = ask_connection_mode_for_transport(transport, server_side=False)
         reality_settings = ask_reality_settings(direct_mode) if transport == "realitymux" else None
+        veil_settings = ask_veil_settings() if is_veil_transport(transport) else None
         
         
         tls_insecure_skip_verify = False
@@ -3744,6 +4080,9 @@ def create_client_tunnel():
         pass
         print("  Enter uses the same default on both servers. Custom keys must match.")
         psk = ask_nonempty(f"  {BOLD}Pre-shared Key (PSK):{RESET}", default=DEFAULT_PSK)
+        while veil_settings is not None and not veil_settings.get("psk") and len(psk) < VEIL_MIN_PSK:
+            print(f"  {FG_RED}⚠️  veil uses this PSK (no veil PSK was set): it needs at least {VEIL_MIN_PSK} characters.{RESET}")
+            psk = ask_nonempty(f"  {BOLD}Pre-shared Key (PSK):{RESET}", default=DEFAULT_PSK)
         
         encryption_config = configure_encryption()
         encryption_enabled = encryption_config["enabled"]
@@ -3802,6 +4141,8 @@ def create_client_tunnel():
             
             if reality_settings is not None:
                 path_dict["reality"] = reality_settings
+            if veil_settings is not None:
+                path_dict["veil"] = veil_settings
             paths.append(path_dict)
             
             print(f"\n  {FG_GREEN}✅ Primary server configured:{RESET} {FG_CYAN}{transport}://{server_addr}{RESET} {FG_WHITE}({connection_pool} connections){RESET}")
@@ -3824,8 +4165,9 @@ def create_client_tunnel():
                 print(f"  {FG_CYAN}5){RESET} {FG_WHITE}wssmux{RESET} (WebSocket Secure with smux)")
                 print(f"  {FG_CYAN}6){RESET} {FG_WHITE}realitymux{RESET} (REALITY key authentication)")
                 print(f"  {FG_CYAN}7){RESET} {FG_WHITE}rawsocket{RESET} (KCP+FEC - high performance)")
+                print(f"  {FG_CYAN}8){RESET} {FG_WHITE}veil{RESET} (anti-DPI UDP + PQ + port-hop)")
                 new_transport_choice = ask_int(f"\n  {BOLD}Select transport:{RESET}", min_=1, max_=7, default=1)
-                transports_backup = {1: "tcpmux", 2: "tlsmux", 3: "kcpmux", 4: "wsmux", 5: "wssmux", 6: "realitymux", 7: "rawsocket"}
+                transports_backup = {1: "tcpmux", 2: "tlsmux", 3: "kcpmux", 4: "wsmux", 5: "wssmux", 6: "realitymux", 7: "rawsocket", 8: "veil"}
                 new_transport = transports_backup[new_transport_choice]
                 
                 
@@ -3888,6 +4230,8 @@ def create_client_tunnel():
                 
                 if new_transport == "realitymux":
                     new_path_dict["reality"] = ask_reality_settings(False)
+                if is_veil_transport(new_transport):
+                    new_path_dict["veil"] = ask_veil_settings()
                 paths.append(new_path_dict)
                 
                 print(f"  {FG_GREEN}✅ Backup server added:{RESET} {FG_CYAN}{new_transport}://{new_server_addr}{RESET} {FG_WHITE}({new_connection_pool} connections){RESET}")
@@ -4002,6 +4346,8 @@ def create_client_tunnel():
         
         if direct_mode and reality_settings is not None:
             cfg["reality"] = reality_settings
+        if veil_settings is not None:
+            cfg["veil"] = veil_settings
         config_path = create_client_config_file(cfg)
         
         print()
@@ -4252,7 +4598,7 @@ def tunnel_health_check(config_path: Path, tunnel: Dict[str,Any] | None = None):
 def _print_l3_directions(data):
     directions = data.get("directions")
     if not isinstance(directions, dict):
-        return 
+        return  # Older cores and non-L3 transports.
     print(f"    {BOLD}L3 Link:{RESET} {directions.get('message', 'Unknown')}")
     rx_path = directions.get("receive_path") or "Peer → Local"
     print(f"    {rx_path} (RX): {directions.get('receive', 'unconfirmed')}")
@@ -4595,7 +4941,9 @@ def core_management_menu():
             c_err("Invalid choice.")
             pause()
 
-NETRIX_SIGNING_PUBLIC_KEY = "d8e36e431ff8e1639ded9a74c7af4e120ac62aaa270a9f156d976cdb57ec9be2"
+# Release trust anchor: build.sh stamps the publisher's PUBLIC signing key.
+# An empty/invalid key fails closed. Never obtain this key from a downloaded archive.
+NETRIX_SIGNING_PUBLIC_KEY = "17abb054e8b732731a5a347c0e481952e516f38f9c60381dad4d302ae530d45a"
 NETRIX_MAX_BINARY = 50 * 1024 * 1024
 NETRIX_MAX_ARCHIVE = 64 * 1024 * 1024
 
@@ -4691,7 +5039,7 @@ def _download_release(url, target):
 
 def _install_verified_release():
     import fcntl
-    _release_trust_key()  
+    _release_trust_key()  # Fail before downloading or stopping any installed binary.
     arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
     if arch not in NETRIX_RELEASE_URLS:
         raise ValueError("Unsupported architecture")
@@ -4709,8 +5057,9 @@ def _install_verified_release():
             _read_release_archive(archive, candidate)
             _verify_release_binary(candidate, arch, private)
             os.chmod(candidate, 0o755)
+            # Only authenticated publisher code can reach this execution point.
             result = subprocess.run([str(candidate), "-version"], capture_output=True, text=True, timeout=15)
-            if result.returncode != 0 or not {"security=4", "trust=3", "l3-auth=1", "license-role=2"}.issubset(result.stdout.split()):
+            if result.returncode != 0 or not {"security=4", "trust=3", "l3-auth=1", "license-role=2", "license-v4=1"}.issubset(result.stdout.split()):
                 raise ValueError("Release startup check failed or obsolete security version")
             if destination.exists():
                 backup = private / "previous"
