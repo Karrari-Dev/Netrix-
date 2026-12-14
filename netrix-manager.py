@@ -4961,7 +4961,7 @@ def _verify_release_binary(candidate, architecture, workdir):
     if (machine is None or data[:6] != b"\x7fELF\x02\x01"
             or int.from_bytes(data[18:20], "little") != machine):
         raise ValueError("Release binary architecture mismatch")
-    if data[-72:-64] != b"NXSIGV1!":
+    if data[-72:-64] != hashlib.sha256(b"netrix-binsig-magic-v2").digest()[:8]:
         raise ValueError("Release signature is missing")
     openssl = shutil.which("openssl")
     if not openssl:
